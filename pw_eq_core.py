@@ -18,21 +18,39 @@ ACTIVE_CONF = CONFIG_DIR / "active.conf"
 STATE_FILE = CONFIG_DIR / "state.json"
 SERVICE_NAME = "pw-eq.service"
 SERVICE_FILE = Path.home() / ".config" / "systemd" / "user" / SERVICE_NAME
-AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "pw-eq-tray.desktop"
 
 EQ_INPUT_NODE = "effect_input.pw_eq_smart"
-LEGACY_EQ_INPUT_NODE = "effect_input.pw_eq"
 EQ_OUTPUT_NODE = "effect_output.pw_eq"
 
 FILTER_MAP = {
-    "PK": "bq_peaking", "PEQ": "bq_peaking", "MODAL": "bq_peaking",
-    "LS": "bq_lowshelf", "LSQ": "bq_lowshelf", "LSC": "bq_lowshelf", "LSCQ": "bq_lowshelf",
-    "HS": "bq_highshelf", "HSQ": "bq_highshelf", "HSC": "bq_highshelf", "HSCQ": "bq_highshelf",
-    "LP": "bq_lowpass", "LPQ": "bq_lowpass",
-    "HP": "bq_highpass", "HPQ": "bq_highpass",
-    "BP": "bq_bandpass", "NO": "bq_notch", "AP": "bq_allpass",
+    "PK": "bq_peaking",
+    "PEQ": "bq_peaking",
+    "MODAL": "bq_peaking",
+    "LS": "bq_lowshelf",
+    "LSQ": "bq_lowshelf",
+    "LSC": "bq_lowshelf",
+    "LSCQ": "bq_lowshelf",
+    "HS": "bq_highshelf",
+    "HSQ": "bq_highshelf",
+    "HSC": "bq_highshelf",
+    "HSCQ": "bq_highshelf",
+    "LP": "bq_lowpass",
+    "LPQ": "bq_lowpass",
+    "HP": "bq_highpass",
+    "HPQ": "bq_highpass",
+    "BP": "bq_bandpass",
+    "NO": "bq_notch",
+    "AP": "bq_allpass",
 }
 NO_GAIN_TYPES = {"bq_lowpass", "bq_highpass", "bq_bandpass", "bq_notch", "bq_allpass"}
+
+_PREAMP_RE = re.compile(r"^\s*Preamp\s*:\s*([+-]?\d+(?:[.,]\d+)?)\s*(?:dB)?", re.I)
+_FILTER_RE = re.compile(r"^(\s*Filter(?:\s+\d+)?\s*:\s*)(ON|OFF)(\s+([A-Za-z0-9_]+)\s*(.*))$", re.I)
+_FC_RE = re.compile(r"\bFc\s+([+-]?\d+(?:[.,]\d+)?)\s*(?:Hz)?", re.I)
+_GAIN_RE = re.compile(r"\bGain\s+([+-]?\d+(?:[.,]\d+)?)\s*(?:dB)?", re.I)
+_Q_RE = re.compile(r"\bQ\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
+_BW_RE = re.compile(r"\bBW\s*Oct\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
+_S_RE = re.compile(r"\bS\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
 
 
 @dataclass
@@ -43,7 +61,6 @@ class EQBand:
     freq: float
     gain: float = 0.0
     q: float = 0.7071
-    line_index: int = -1
 
 
 @dataclass
@@ -56,7 +73,7 @@ class EQProfile:
 
 
 def is_eq_node(node_name: str) -> bool:
-    return node_name in (EQ_INPUT_NODE, LEGACY_EQ_INPUT_NODE)
+    return node_name == EQ_INPUT_NODE
 
 
 def ensure_dirs() -> None:
@@ -64,9 +81,18 @@ def ensure_dirs() -> None:
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def sanitize_profile_name(name: str) -> str:
+    clean = re.sub(r"[/\\\x00]+", "_", name).strip().lstrip(".")
+    if not clean:
+        raise ValueError("Invalid profile name.")
+    return clean
+
+
 def _num(s: str) -> float:
     s = s.strip()
-    return float(s.replace(",", "") if re.match(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$", s) else s.replace(",", "."))
+    if re.match(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$", s):
+        return float(s.replace(",", ""))
+    return float(s.replace(",", "."))
 
 
 def _fmt(v: float) -> str:
@@ -86,56 +112,85 @@ def _slope_to_q(slope: float, gain_db: float) -> float:
     return 0.7071 if inner <= 0.01 else 1.0 / math.sqrt(inner)
 
 
+def _parse_filter_line(line: str) -> Tuple[Optional[re.Match], Optional[EQBand], Optional[str]]:
+    fm = _FILTER_RE.match(line)
+    if not fm:
+        return None, None, None
+
+    enabled = fm.group(2).upper() == "ON"
+    raw_type = fm.group(4).upper()
+    rest = re.sub(r"^\s*\d+\s*dB\b", "", fm.group(5), flags=re.I)
+
+    pw_type = FILTER_MAP.get(raw_type)
+    if not pw_type:
+        return fm, None, f"Unsupported '{raw_type}'"
+
+    fc_m = _FC_RE.search(rest)
+    if not fc_m:
+        return fm, None, "Missing Fc"
+
+    freq = _num(fc_m.group(1))
+    gm = _GAIN_RE.search(rest)
+    gain = _num(gm.group(1)) if gm else 0.0
+
+    if qm := _Q_RE.search(rest):
+        q = _num(qm.group(1))
+    elif bm := _BW_RE.search(rest):
+        q = _bw_to_q(_num(bm.group(1)))
+    elif (sm := _S_RE.search(rest)) and pw_type in ("bq_lowshelf", "bq_highshelf"):
+        q = _slope_to_q(_num(sm.group(1)), gain)
+    elif pw_type in NO_GAIN_TYPES or pw_type in ("bq_lowshelf", "bq_highshelf"):
+        q = 0.7071
+    else:
+        q = 1.0
+
+    return fm, EQBand(enabled, raw_type, pw_type, freq, gain, max(q, 0.05)), None
+
+
 def parse_eq_text(text: str, name: str = "Untitled") -> EQProfile:
     profile = EQProfile(name=name, raw_text=text)
-    preamp_re = re.compile(r"^\s*Preamp\s*:\s*([+-]?\d+(?:[.,]\d+)?)\s*(?:dB)?", re.I)
-    filter_re = re.compile(r"^\s*Filter(?:\s+\d+)?\s*:\s*(ON|OFF)\s+([A-Za-z0-9_]+)\s*(.*)$", re.I)
-    fc_re = re.compile(r"\bFc\s+([+-]?\d+(?:[.,]\d+)?)\s*(?:Hz)?", re.I)
-    gain_re = re.compile(r"\bGain\s+([+-]?\d+(?:[.,]\d+)?)\s*(?:dB)?", re.I)
-    q_re = re.compile(r"\bQ\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
-    bw_re = re.compile(r"\bBW\s*Oct\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
-    s_re = re.compile(r"\bS\s+([+-]?\d+(?:[.,]\d+)?)", re.I)
-
     for idx, line in enumerate(text.splitlines()):
         st = line.strip()
         if not st or st.startswith(("#", ";")):
             continue
-        if pm := preamp_re.match(st):
+        if pm := _PREAMP_RE.match(st):
             profile.preamp = _num(pm.group(1))
             continue
-        if fm := filter_re.match(st):
-            enabled, raw_type = fm.group(1).upper() == "ON", fm.group(2).upper()
-            rest = re.sub(r"^\s*\d+\s*dB\b", "", fm.group(3), flags=re.I)
-            pw_type = FILTER_MAP.get(raw_type)
-            if not pw_type:
-                profile.warnings.append(f"Line {idx + 1}: Unsupported '{raw_type}'")
-                continue
-            fc_m = fc_re.search(rest)
-            if not fc_m:
-                profile.warnings.append(f"Line {idx + 1}: Missing Fc")
-                continue
-            freq = _num(fc_m.group(1))
-            gain = _num(gm.group(1)) if (gm := gain_re.search(rest)) else 0.0
-            if qm := q_re.search(rest):
-                q = _num(qm.group(1))
-            elif bm := bw_re.search(rest):
-                q = _bw_to_q(_num(bm.group(1)))
-            elif (sm := s_re.search(rest)) and pw_type in ("bq_lowshelf", "bq_highshelf"):
-                q = _slope_to_q(_num(sm.group(1)), gain)
-            else:
-                q = 0.7071 if pw_type in NO_GAIN_TYPES or pw_type in ("bq_lowshelf", "bq_highshelf") else 1.0
-            profile.bands.append(EQBand(enabled, raw_type, pw_type, freq, gain, max(q, 0.05), idx))
+        _, band, err = _parse_filter_line(st)
+        if err:
+            profile.warnings.append(f"Line {idx + 1}: {err}")
+        elif band:
+            profile.bands.append(band)
     return profile
 
 
-def format_eq_text(profile: EQProfile) -> str:
-    lines = [f"Preamp: {_fmt(profile.preamp)} dB"]
-    for i, b in enumerate(profile.bands, 1):
-        st = "ON" if b.enabled else "OFF"
-        if b.pw_type in NO_GAIN_TYPES:
-            lines.append(f"Filter {i}: {st} {b.raw_type} Fc {_fmt(b.freq)} Hz Q {_fmt(b.q)}")
-        else:
-            lines.append(f"Filter {i}: {st} {b.raw_type} Fc {_fmt(b.freq)} Hz Gain {_fmt(b.gain)} dB Q {_fmt(b.q)}")
+def update_preamp_in_text(text: str, preamp: float) -> str:
+    lines = text.splitlines()
+    new_line = f"Preamp: {_fmt(preamp)} dB"
+    last_idx = -1
+    for i, line in enumerate(lines):
+        if _PREAMP_RE.match(line.strip()):
+            last_idx = i
+    if last_idx >= 0:
+        lines[last_idx] = new_line
+    else:
+        lines.insert(0, new_line)
+    return "\n".join(lines) + "\n"
+
+
+def toggle_band_in_text(text: str, band_index: int, enabled: bool) -> str:
+    lines = text.splitlines()
+    current_band = 0
+    for i, line in enumerate(lines):
+        st = line.strip()
+        if not st or st.startswith(("#", ";")) or _PREAMP_RE.match(st):
+            continue
+        fm, band, _ = _parse_filter_line(line)
+        if band and fm:
+            if current_band == band_index:
+                lines[i] = f"{fm.group(1)}{'ON' if enabled else 'OFF'}{fm.group(3)}"
+                break
+            current_band += 1
     return "\n".join(lines) + "\n"
 
 
@@ -143,22 +198,32 @@ def _biquad_coeffs(pw_type: str, freq: float, gain: float, q: float, fs: float =
     freq = max(1.0, min(freq, fs / 2.0 - 1.0))
     q = max(q, 0.05)
     w0 = 2.0 * math.pi * freq / fs
-    cw, sw = math.cos(w0), math.sin(w0)
-    alpha, a = sw / (2.0 * q), 10.0 ** (gain / 40.0)
+    cw = math.cos(w0)
+    sw = math.sin(w0)
+    alpha = sw / (2.0 * q)
+    a = 10.0 ** (gain / 40.0)
 
     if pw_type == "bq_peaking":
         return (1 + alpha * a, -2 * cw, 1 - alpha * a, 1 + alpha / a, -2 * cw, 1 - alpha / a)
     if pw_type == "bq_lowshelf":
         k = 2.0 * math.sqrt(a) * alpha
         return (
-            a * ((a + 1) - (a - 1) * cw + k), 2 * a * ((a - 1) - (a + 1) * cw), a * ((a + 1) - (a - 1) * cw - k),
-            (a + 1) + (a - 1) * cw + k, -2 * ((a - 1) + (a + 1) * cw), (a + 1) + (a - 1) * cw - k,
+            a * ((a + 1) - (a - 1) * cw + k),
+            2 * a * ((a - 1) - (a + 1) * cw),
+            a * ((a + 1) - (a - 1) * cw - k),
+            (a + 1) + (a - 1) * cw + k,
+            -2 * ((a - 1) + (a + 1) * cw),
+            (a + 1) + (a - 1) * cw - k,
         )
     if pw_type == "bq_highshelf":
         k = 2.0 * math.sqrt(a) * alpha
         return (
-            a * ((a + 1) + (a - 1) * cw + k), -2 * a * ((a - 1) + (a + 1) * cw), a * ((a + 1) + (a - 1) * cw - k),
-            (a + 1) - (a - 1) * cw + k, 2 * ((a - 1) - (a + 1) * cw), (a + 1) - (a - 1) * cw - k,
+            a * ((a + 1) + (a - 1) * cw + k),
+            -2 * a * ((a - 1) + (a + 1) * cw),
+            a * ((a + 1) + (a - 1) * cw - k),
+            (a + 1) - (a - 1) * cw + k,
+            2 * ((a - 1) - (a + 1) * cw),
+            (a + 1) - (a - 1) * cw - k,
         )
     if pw_type == "bq_lowpass":
         return ((1 - cw) / 2, 1 - cw, (1 - cw) / 2, 1 + alpha, -2 * cw, 1 - alpha)
@@ -186,12 +251,14 @@ def compute_response_curve(profile: EQProfile, n_points: int = 200, fs: float = 
             den = a0 + a1 * z1 + a2 * z2
             mag = abs((b0 + b1 * z1 + b2 * z2) / den) if abs(den) > 1e-12 else 1.0
             raw_db[i] += 20.0 * math.log10(max(mag, 1e-12))
-    return freqs, raw_db, [v + profile.preamp for v in raw_db]
+    total_db = [v + profile.preamp for v in raw_db]
+    return freqs, raw_db, total_db
 
 
 def recommended_preamp(profile: EQProfile) -> float:
     _, raw_db, _ = compute_response_curve(profile, n_points=300)
-    return round(-max(0.0, max(raw_db) if raw_db else 0.0), 2)
+    peak = max(raw_db) if raw_db else 0.0
+    return round(-max(0.0, peak), 2)
 
 
 def _esc(s: str) -> str:
@@ -208,7 +275,9 @@ def generate_pipewire_conf(profile: EQProfile, target_node: str = "", smart_filt
         if not b.enabled:
             continue
         if b.pw_type in NO_GAIN_TYPES:
-            fl.append(f"                                {{ type = {b.pw_type}, freq = {_fmt(b.freq)}, q = {_fmt(b.q)} }}")
+            fl.append(
+                f"                                {{ type = {b.pw_type}, freq = {_fmt(b.freq)}, q = {_fmt(b.q)} }}"
+            )
         else:
             fl.append(
                 f"                                {{ type = {b.pw_type}, freq = {_fmt(b.freq)}, gain = {_fmt(b.gain)}, q = {_fmt(b.q)} }}"
@@ -271,13 +340,19 @@ context.modules = [
 
 def load_state() -> dict:
     ensure_dirs()
-    d = {"active_profile": "", "target_node": "", "smart_filter": True, "prev_default_sink": "", "prev_configured_sink": ""}
+    state = {
+        "active_profile": "",
+        "target_node": "",
+        "smart_filter": True,
+        "prev_default_sink": "",
+        "prev_configured_sink": "",
+    }
     if STATE_FILE.exists():
         try:
-            d.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+            state.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
         except Exception:
             pass
-    return d
+    return state
 
 
 def save_state(state: dict) -> None:
@@ -291,24 +366,27 @@ def list_profiles() -> List[str]:
 
 
 def get_profile_path(name: str) -> Path:
-    return PROFILES_DIR / f"{name.replace('/', '_').strip()}.txt"
+    return PROFILES_DIR / f"{sanitize_profile_name(name)}.txt"
 
 
 def load_profile(name: str) -> EQProfile:
-    return parse_eq_text(get_profile_path(name).read_text(encoding="utf-8"), name=name)
+    clean = sanitize_profile_name(name)
+    path = PROFILES_DIR / f"{clean}.txt"
+    return parse_eq_text(path.read_text(encoding="utf-8"), name=clean)
 
 
-def save_profile_text(name: str, text: str) -> Path:
+def save_profile_text(name: str, text: str) -> str:
     ensure_dirs()
-    p = get_profile_path(name)
-    p.write_text(text, encoding="utf-8")
-    return p
+    clean = sanitize_profile_name(name)
+    path = PROFILES_DIR / f"{clean}.txt"
+    path.write_text(text, encoding="utf-8")
+    return clean
 
 
 def delete_profile(name: str) -> None:
-    p = get_profile_path(name)
-    if p.exists():
-        p.unlink()
+    path = get_profile_path(name)
+    if path.exists():
+        path.unlink()
 
 
 def _run(cmd: List[str]) -> subprocess.CompletedProcess:
@@ -323,6 +401,7 @@ def get_pw_sinks_and_defaults() -> Tuple[List[dict], str, str]:
         objs = json.loads(res.stdout)
     except Exception:
         return [], "", ""
+
     sinks, default_sink, configured_sink = [], "", ""
     for obj in objs:
         t = obj.get("type")
@@ -330,19 +409,23 @@ def get_pw_sinks_and_defaults() -> Tuple[List[dict], str, str]:
             props = obj.get("info", {}).get("props", {})
             if props.get("media.class") == "Audio/Sink":
                 nn = props.get("node.name", "")
-                sinks.append({"id": obj.get("id"), "name": nn, "description": props.get("node.description") or props.get("node.nick") or nn})
+                sinks.append({
+                    "id": obj.get("id"),
+                    "name": nn,
+                    "description": props.get("node.description") or props.get("node.nick") or nn,
+                })
         elif t == "PipeWire:Interface:Metadata" and obj.get("props", {}).get("metadata.name") == "default":
-            for e in obj.get("metadata", []):
-                val = e.get("value")
+            for entry in obj.get("metadata", []):
+                val = entry.get("value")
                 if isinstance(val, str):
                     try:
                         val = json.loads(val)
                     except Exception:
                         val = {}
                 if isinstance(val, dict):
-                    if e.get("key") == "default.audio.sink":
+                    if entry.get("key") == "default.audio.sink":
                         default_sink = val.get("name", "")
-                    elif e.get("key") == "default.configured.audio.sink":
+                    elif entry.get("key") == "default.configured.audio.sink":
                         configured_sink = val.get("name", "")
     return sinks, default_sink, configured_sink
 
@@ -361,13 +444,14 @@ def _restore_hardware_default(state: dict) -> None:
 
 
 def is_eq_running() -> bool:
-    r = _run(["systemctl", "--user", "is-active", SERVICE_NAME])
-    return r.returncode == 0 and r.stdout.strip() == "active"
+    res = _run(["systemctl", "--user", "is-active", SERVICE_NAME])
+    return res.returncode == 0 and res.stdout.strip() == "active"
 
 
 def ensure_systemd_unit() -> None:
     SERVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    unit = """[Unit]
+    pw_bin = shutil.which("pipewire") or "/usr/bin/pipewire"
+    unit = f"""[Unit]
 Description=PipeWire Native Parametric EQ (pw-eq)
 After=pipewire.service wireplumber.service
 Wants=pipewire.service wireplumber.service
@@ -375,7 +459,7 @@ PartOf=pipewire.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/pipewire -c %h/.config/pw-eq/active.conf
+ExecStart={pw_bin} -c %h/.config/pw-eq/active.conf
 Restart=on-failure
 RestartSec=1
 
@@ -387,46 +471,36 @@ WantedBy=pipewire.service
         _run(["systemctl", "--user", "daemon-reload"])
 
 
-def apply_profile(
-    profile_name: str,
-    target_node: Optional[str] = None,
-    smart_filter: Optional[bool] = None,
-    enable_on_boot: bool = True,
-) -> Tuple[bool, str]:
+def apply_profile(profile_name: str) -> Tuple[bool, str]:
     ensure_dirs()
     ensure_systemd_unit()
     state = load_state()
-
-    if target_node is not None:
-        state["target_node"] = target_node
-    if smart_filter is not None:
-        state["smart_filter"] = smart_filter
     use_smart = state.get("smart_filter", True)
 
     prof = load_profile(profile_name)
     if not prof.bands and abs(prof.preamp) < 1e-4:
-        return False, f"Profile '{profile_name}' has no active EQ bands."
+        return False, f"Profile '{prof.name}' has no active EQ bands."
 
     _, cur_def, cur_cfg = get_pw_sinks_and_defaults()
     if cur_def and not is_eq_node(cur_def):
         state["prev_default_sink"] = cur_def
     state["prev_configured_sink"] = cur_cfg if (cur_cfg and not is_eq_node(cur_cfg)) else ""
 
-    ACTIVE_CONF.write_text(generate_pipewire_conf(prof, state.get("target_node", ""), use_smart), encoding="utf-8")
-    state["active_profile"] = profile_name
+    conf = generate_pipewire_conf(prof, state.get("target_node", ""), use_smart)
+    ACTIVE_CONF.write_text(conf, encoding="utf-8")
+    state["active_profile"] = prof.name
     save_state(state)
 
     if use_smart:
         _restore_hardware_default(state)
-    if enable_on_boot:
-        _run(["systemctl", "--user", "enable", SERVICE_NAME])
+    _run(["systemctl", "--user", "enable", SERVICE_NAME])
 
     res = _run(["systemctl", "--user", "restart", SERVICE_NAME])
     if res.returncode != 0:
         return False, f"Failed to start {SERVICE_NAME}: {res.stderr.strip()}"
 
     eq_id = None
-    for _ in range(50):
+    for _ in range(20):
         sinks_now, _, _ = get_pw_sinks_and_defaults()
         for s in sinks_now:
             if s["name"] == EQ_INPUT_NODE:
@@ -434,7 +508,7 @@ def apply_profile(
                 break
         if eq_id is not None:
             break
-        time.sleep(0.05)
+        time.sleep(0.15)
 
     if eq_id is not None:
         _run(["wpctl", "set-mute", str(eq_id), "0"])
@@ -442,34 +516,13 @@ def apply_profile(
         if not use_smart:
             _run(["wpctl", "set-default", str(eq_id)])
 
-    return True, f"Applied '{profile_name}' ({sum(1 for b in prof.bands if b.enabled)} active bands)"
+    active_bands = sum(1 for b in prof.bands if b.enabled)
+    return True, f"Applied '{prof.name}' ({active_bands} active bands)"
 
 
-def stop_eq(disable_on_boot: bool = True) -> Tuple[bool, str]:
+def stop_eq() -> Tuple[bool, str]:
     state = load_state()
     _run(["systemctl", "--user", "stop", SERVICE_NAME])
-    if disable_on_boot:
-        _run(["systemctl", "--user", "disable", SERVICE_NAME])
+    _run(["systemctl", "--user", "disable", SERVICE_NAME])
     _restore_hardware_default(state)
     return True, "Parametric EQ disabled (bypassed)."
-
-
-def set_autostart_tray(enabled: bool) -> None:
-    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if enabled:
-        gui_cmd = shutil.which("pw-eq-gui") or str(Path.home() / ".local" / "bin" / "pw-eq-gui")
-        AUTOSTART_FILE.write_text(
-            f"""[Desktop Entry]
-Type=Application
-Name=PipeWire Parametric EQ (Tray)
-Comment=System tray controller for PipeWire Parametric EQ
-Exec={gui_cmd} --tray
-Icon=audio-card
-Terminal=false
-Categories=AudioVideo;Audio;
-X-GNOME-Autostart-enabled=true
-""",
-            encoding="utf-8",
-        )
-    elif AUTOSTART_FILE.exists():
-        AUTOSTART_FILE.unlink()
