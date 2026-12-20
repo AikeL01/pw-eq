@@ -3,18 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import threading
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-for _p in (Path(__file__).resolve().parent, Path.home() / ".local" / "lib" / "pw-eq"):
-    if (_p / "pw_eq_core.py").exists():
-        sys.path.insert(0, str(_p))
-        break
 import pw_eq_core as core
 
 HTML = r"""<!doctype html>
@@ -91,14 +85,16 @@ HTML = r"""<!doctype html>
       <button class="tonal" onclick="document.getElementById('fileInput').click()">Import</button>
       <button class="tonal" onclick="pastePreset()">Paste</button>
       <button class="danger" onclick="deleteProfile()">Delete</button>
-      <button class="primary" onclick="applySelected()">Apply</button>
+      <button id="applyBtn" class="primary" onclick="applySelected()">Apply</button>
       <button onclick="quitApp()">Quit</button>
     </div>
     <div class="row">
       <span class="lbl">Output</span>
       <select id="sinkSel" class="grow" onchange="saveSettings()"></select>
       <button onclick="refreshState()" title="Refresh output devices">↻</button>
-      <label class="chk" title="Keep hardware device as default sink with a single volume slider"><input type="checkbox" id="smartCb" onchange="saveSettings()"> Smart Filter mode</label>
+      <label class="chk" title="Keep hardware device as default sink with a single volume slider">
+        <input type="checkbox" id="smartCb" onchange="saveSettings()"> Smart Filter mode
+      </label>
     </div>
   </div>
 
@@ -119,11 +115,16 @@ HTML = r"""<!doctype html>
         <button class="tonal" onclick="autoPreamp()">Auto-Preamp (0 dB)</button>
         <span class="lbl" id="bandCount" style="margin-left:auto">0 bands</span>
       </div>
-      <table><thead><tr><th>Active</th><th>#</th><th>Type</th><th>Frequency (Hz)</th><th>Gain (dB)</th><th>Q</th></tr></thead><tbody id="bandsBody"></tbody></table>
+      <table>
+        <thead><tr><th>Active</th><th>#</th><th>Type</th><th>Frequency (Hz)</th><th>Gain (dB)</th><th>Q</th></tr></thead>
+        <tbody id="bandsBody"></tbody>
+      </table>
     </div>
     <div class="pane" id="pane1">
       <textarea id="rawEdit" placeholder="Preamp: -6.2 dB&#10;Filter 1: ON PK Fc 105 Hz Gain 2.1 dB Q 0.71"></textarea>
-      <div class="row" style="justify-content:flex-end;margin-top:10px"><button class="primary" onclick="saveRawAndApply()">Save &amp; Apply</button></div>
+      <div class="row" style="justify-content:flex-end;margin-top:10px">
+        <button class="primary" onclick="saveRawAndApply()">Save &amp; Apply</button>
+      </div>
     </div>
     <div class="pane" id="pane2">
       <div class="lbl" id="infoMeta" style="margin-bottom:10px"></div>
@@ -138,164 +139,353 @@ HTML = r"""<!doctype html>
   <h3 style="margin:0 0 12px 0;font-size:18px;font-weight:600">Paste EQ Preset</h3>
   <input type="text" id="pasteName" placeholder="Profile name" style="width:100%;margin-bottom:10px">
   <textarea id="pasteBody" style="min-height:170px" placeholder="Preamp: -6.2 dB&#10;Filter 1: ON PK Fc 105 Hz Gain 2.1 dB Q 0.71"></textarea>
-  <div class="row" style="justify-content:flex-end;margin-top:14px"><button onclick="pasteDlg.close()">Cancel</button><button class="primary" onclick="submitPasteModal()">Save &amp; Apply</button></div>
+  <div class="row" style="justify-content:flex-end;margin-top:14px">
+    <button onclick="pasteDlg.close()">Cancel</button>
+    <button class="primary" onclick="submitPasteModal()">Save &amp; Apply</button>
+  </div>
 </dialog>
 
 <script>
 let currentProf = null;
-const hoverText = document.getElementById("hoverTxt"), pasteDlg = document.getElementById("pasteDlg");
-const api = async (u, b = null) => (await fetch(u, b ? { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(b) } : {})).json();
-const setStatus = m => { document.getElementById("statusMsg").textContent = m; };
-const switchTab = idx => {
-  document.querySelectorAll(".tab").forEach((e, i) => e.classList.toggle("active", i === idx));
-  document.querySelectorAll(".pane").forEach((e, i) => e.classList.toggle("active", i === idx));
-};
-async function refreshState(selectName = null) {
-  const s = await api("/api/state"), tbtn = document.getElementById("toggleBtn"), active = s.state.active_profile || "";
-  tbtn.className = s.running ? "on" : "off";
-  tbtn.textContent = s.running ? (active ? `EQ On · ${active}` : "EQ On") : "EQ Off";
-  const psel = document.getElementById("profileSel"), prev = selectName || psel.value || active;
-  psel.innerHTML = "";
-  for (const p of s.profiles) { const o = document.createElement("option"); o.value = o.textContent = p; psel.appendChild(o); }
-  if (s.profiles.includes(prev)) psel.value = prev;
-  const ssel = document.getElementById("sinkSel");
-  ssel.innerHTML = '<option value="">Auto (Default Hardware Output)</option>';
-  for (const k of s.sinks) { const o = document.createElement("option"); o.value = k.name; o.textContent = k.description; ssel.appendChild(o); }
-  ssel.value = s.state.target_node || "";
-  document.getElementById("smartCb").checked = s.state.smart_filter !== false;
-  document.getElementById("confPreview").value = s.active_conf || "(No active.conf generated yet)";
-  document.getElementById("infoMeta").textContent = `Service: ${s.service_name}  ·  Profiles: ${s.profiles_dir}`;
-  if (psel.value) await loadProfile(psel.value); else { currentProf = null; renderProfile(null); }
+let isRunning = false;
+const hoverText = document.getElementById("hoverTxt");
+const pasteDlg = document.getElementById("pasteDlg");
+
+async function api(url, body = null) {
+  const opts = body
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : {};
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.message || data.error || `HTTP ${res.status}`);
+  }
+  return data;
 }
+
+function setStatus(msg) {
+  document.getElementById("statusMsg").textContent = msg;
+}
+
+function markUnapplied() {
+  if (isRunning) {
+    document.getElementById("applyBtn").textContent = "Apply *";
+    setStatus("Saved (click Apply to update live EQ)");
+  }
+}
+
+function switchTab(idx) {
+  document.querySelectorAll(".tab").forEach((el, i) => el.classList.toggle("active", i === idx));
+  document.querySelectorAll(".pane").forEach((el, i) => el.classList.toggle("active", i === idx));
+}
+
+async function refreshState(selectName = null) {
+  try {
+    const s = await api("/api/state");
+    isRunning = s.running;
+    document.getElementById("applyBtn").textContent = "Apply";
+
+    const tbtn = document.getElementById("toggleBtn");
+    const active = s.state.active_profile || "";
+    tbtn.className = s.running ? "on" : "off";
+    tbtn.textContent = s.running ? (active ? `EQ On · ${active}` : "EQ On") : "EQ Off";
+
+    const psel = document.getElementById("profileSel");
+    const prev = selectName || psel.value || active;
+    psel.innerHTML = "";
+    for (const p of s.profiles) {
+      const o = document.createElement("option");
+      o.value = p;
+      o.textContent = p;
+      psel.appendChild(o);
+    }
+    if (s.profiles.includes(prev)) {
+      psel.value = prev;
+    }
+
+    const ssel = document.getElementById("sinkSel");
+    ssel.innerHTML = '<option value="">Auto (Default Hardware Output)</option>';
+    for (const k of s.sinks) {
+      const o = document.createElement("option");
+      o.value = k.name;
+      o.textContent = k.description;
+      ssel.appendChild(o);
+    }
+    ssel.value = s.state.target_node || "";
+
+    document.getElementById("smartCb").checked = s.state.smart_filter !== false;
+    document.getElementById("confPreview").value = s.active_conf || "(No active.conf generated yet)";
+    document.getElementById("infoMeta").textContent = `Service: ${s.service_name}  ·  Profiles: ${s.profiles_dir}`;
+
+    if (psel.value) {
+      await loadProfile(psel.value);
+    } else {
+      currentProf = null;
+      renderProfile(null);
+    }
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
 async function loadProfile(name) {
   if (!name) return;
-  currentProf = await api(`/api/profile?name=${encodeURIComponent(name)}`);
-  renderProfile(currentProf);
-  setStatus(currentProf.warnings?.length ? currentProf.warnings[0] : `Loaded ${name}`);
+  try {
+    currentProf = await api(`/api/profile?name=${encodeURIComponent(name)}`);
+    renderProfile(currentProf);
+    setStatus(currentProf.warnings?.length ? currentProf.warnings[0] : `Loaded ${name}`);
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
 function renderProfile(prof) {
-  const tbody = document.getElementById("bandsBody"); tbody.innerHTML = "";
-  if (!prof) { document.getElementById("rawEdit").value = ""; document.getElementById("bandCount").textContent = "0 bands"; drawPlot(null); return; }
+  const tbody = document.getElementById("bandsBody");
+  tbody.innerHTML = "";
+  if (!prof) {
+    document.getElementById("rawEdit").value = "";
+    document.getElementById("bandCount").textContent = "0 bands";
+    drawPlot(null);
+    return;
+  }
+
   document.getElementById("preampIn").value = prof.preamp.toFixed(2);
   document.getElementById("rawEdit").value = prof.raw_text;
   const activeCount = prof.bands.filter(b => b.enabled).length;
   document.getElementById("bandCount").textContent = `${activeCount} of ${prof.bands.length} bands active`;
+
   prof.bands.forEach((b, i) => {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td><input type="checkbox" ${b.enabled ? "checked" : ""} onchange="toggleBand(${i},this.checked)"></td>
-      <td class="num" style="color:var(--muted)">${i + 1}</td><td>${b.raw_type}</td><td class="num">${b.freq.toFixed(1)}</td>
-      <td class="num" style="color:${b.has_gain && b.gain > 0 ? "var(--primary)" : "var(--text)"}">${b.has_gain ? (b.gain >= 0 ? "+" : "") + b.gain.toFixed(2) : "—"}</td>
+    const gainColor = b.has_gain && b.gain > 0 ? "var(--primary)" : "var(--text)";
+    const gainText = b.has_gain ? `${b.gain >= 0 ? "+" : ""}${b.gain.toFixed(2)}` : "—";
+    tr.innerHTML = `
+      <td><input type="checkbox" ${b.enabled ? "checked" : ""} onchange="toggleBand(${i}, this.checked)"></td>
+      <td class="num" style="color:var(--muted)">${i + 1}</td>
+      <td>${b.raw_type}</td>
+      <td class="num">${b.freq.toFixed(1)}</td>
+      <td class="num" style="color:${gainColor}">${gainText}</td>
       <td class="num">${b.q.toFixed(3)}</td>`;
     tbody.appendChild(tr);
   });
   drawPlot(prof);
 }
+
 function drawPlot(prof) {
-  const svg = document.getElementById("plot"), W = 840, H = 245, pL = 48, pR = 18, pT = 26, pB = 28, pw = W - pL - pR, ph = H - pT - pB;
+  const svg = document.getElementById("plot");
+  const W = 840, H = 245, pL = 48, pR = 18, pT = 26, pB = 28;
+  const pw = W - pL - pR;
+  const ph = H - pT - pB;
+
   let minDb = -15, maxDb = 15;
   if (prof?.curve.freqs.length) {
     const all = prof.curve.total_db.concat(prof.curve.raw_db);
-    const span = Math.max(15, Math.ceil(Math.max(Math.abs(Math.max(...all)), Math.abs(Math.min(...all))) / 5) * 5);
-    minDb = -span; maxDb = span;
+    const maxAbs = Math.max(Math.abs(Math.max(...all)), Math.abs(Math.min(...all)));
+    const span = Math.max(15, Math.ceil(maxAbs / 5) * 5);
+    minDb = -span;
+    maxDb = span;
   }
   svg._bounds = { pL, pT, pw, ph, minDb, maxDb };
+
   const xF = f => pL + pw * (Math.log10(Math.max(20, Math.min(20000, f)) / 20) / Math.log10(1000));
   const yD = d => pT + ph * (1 - (Math.max(minDb, Math.min(maxDb, d)) - minDb) / (maxDb - minDb));
+
   let out = "";
   for (const gf of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) {
     const x = xF(gf).toFixed(1);
-    out += `<line x1="${x}" y1="${pT}" x2="${x}" y2="${pT+ph}" stroke="#26221f"/><text x="${x}" y="${H-8}" fill="#b5a69c" font-size="11.5" text-anchor="middle">${gf >= 1000 ? (gf/1000)+"k" : gf}</text>`;
+    const label = gf >= 1000 ? `${gf / 1000}k` : gf;
+    out += `<line x1="${x}" y1="${pT}" x2="${x}" y2="${pT + ph}" stroke="#26221f"/>`;
+    out += `<text x="${x}" y="${H - 8}" fill="#b5a69c" font-size="11.5" text-anchor="middle">${label}</text>`;
   }
+
   const step = (maxDb - minDb) <= 30 ? 5 : 10;
   for (let d = minDb; d <= maxDb + 0.01; d += step) {
-    const y = yD(d).toFixed(1), z = Math.abs(d) < 0.01;
-    out += `<line x1="${pL}" y1="${y}" x2="${pL+pw}" y2="${y}" stroke="${z ? "#5b5049" : "#26221f"}" ${z ? 'stroke-dasharray="5,4"' : ""}/><text x="${pL-8}" y="${+y+4}" fill="${z ? "#efe5de" : "#b5a69c"}" font-size="11.5" text-anchor="end">${d > 0 ? "+"+d : d}</text>`;
+    const y = yD(d).toFixed(1);
+    const zero = Math.abs(d) < 0.01;
+    out += `<line x1="${pL}" y1="${y}" x2="${pL + pw}" y2="${y}" stroke="${zero ? "#5b5049" : "#26221f"}" ${zero ? 'stroke-dasharray="5,4"' : ""}/>`;
+    out += `<text x="${pL - 8}" y="${+y + 4}" fill="${zero ? "#efe5de" : "#b5a69c"}" font-size="11.5" text-anchor="end">${d > 0 ? "+" + d : d}</text>`;
   }
+
   if (prof?.curve.freqs.length) {
     const rawPts = prof.curve.freqs.map((f, i) => `${xF(f).toFixed(1)},${yD(prof.curve.raw_db[i]).toFixed(1)}`).join(" ");
     const totPts = prof.curve.freqs.map((f, i) => `${xF(f).toFixed(1)},${yD(prof.curve.total_db[i]).toFixed(1)}`).join(" ");
-    const y0 = yD(0).toFixed(1), x0 = xF(prof.curve.freqs[0]).toFixed(1), x1 = xF(prof.curve.freqs[prof.curve.freqs.length - 1]).toFixed(1);
-    const peak = Math.max(...prof.curve.total_db), clip = peak > 0.1, col = clip ? "#f2b8b5" : "#eab488";
-    out += `<polygon fill="${clip ? "rgba(242,184,181,0.14)" : "rgba(234,180,136,0.14)"}" points="${x0},${y0} ${totPts} ${x1},${y0}"/>`;
+    const y0 = yD(0).toFixed(1);
+    const x0 = xF(prof.curve.freqs[0]).toFixed(1);
+    const x1 = xF(prof.curve.freqs[prof.curve.freqs.length - 1]).toFixed(1);
+    const peak = Math.max(...prof.curve.total_db);
+    const clip = peak > 0.1;
+    const col = clip ? "#f2b8b5" : "#eab488";
+    const fill = clip ? "rgba(242,184,181,0.14)" : "rgba(234,180,136,0.14)";
+
+    out += `<polygon fill="${fill}" points="${x0},${y0} ${totPts} ${x1},${y0}"/>`;
     out += `<polyline fill="none" stroke="#6f635b" stroke-width="1.4" stroke-dasharray="3,4" points="${rawPts}"/>`;
     out += `<polyline fill="none" stroke="${col}" stroke-width="2.5" stroke-linejoin="round" points="${totPts}"/>`;
-    for (const b of prof.bands) if (b.enabled) out += `<circle cx="${xF(b.freq).toFixed(1)}" cy="${yD(b.gain).toFixed(1)}" r="4" fill="#141210" stroke="${col}" stroke-width="2"/>`;
-    out += `<text x="${pL+pw-2}" y="17" fill="${col}" font-size="12.5" font-weight="600" text-anchor="end">Peak: ${peak >= 0 ? "+" : ""}${peak.toFixed(2)} dB${clip ? "  (Clipping risk)" : ""}</text>`;
+    for (const b of prof.bands) {
+      if (b.enabled && b.has_gain) {
+        out += `<circle cx="${xF(b.freq).toFixed(1)}" cy="${yD(b.gain).toFixed(1)}" r="4" fill="#141210" stroke="${col}" stroke-width="2"/>`;
+      }
+    }
+    out += `<text x="${pL + pw - 2}" y="17" fill="${col}" font-size="12.5" font-weight="600" text-anchor="end">Peak: ${peak >= 0 ? "+" : ""}${peak.toFixed(2)} dB${clip ? "  (Clipping risk)" : ""}</text>`;
   }
   svg.innerHTML = out;
 }
+
 function onPlotHover(e) {
-  const svg = document.getElementById("plot"); if (!svg._bounds) return;
-  const r = svg.getBoundingClientRect(), b = svg._bounds;
-  const x = (e.clientX - r.left) * (840 / r.width), y = (e.clientY - r.top) * (245 / r.height);
-  if (x < b.pL || x > b.pL + b.pw || y < b.pT || y > b.pT + b.ph) { hoverText.textContent = ""; return; }
+  const svg = document.getElementById("plot");
+  if (!svg._bounds) return;
+  const r = svg.getBoundingClientRect();
+  const b = svg._bounds;
+  const x = (e.clientX - r.left) * (840 / r.width);
+  const y = (e.clientY - r.top) * (245 / r.height);
+  if (x < b.pL || x > b.pL + b.pw || y < b.pT || y > b.pT + b.ph) {
+    hoverText.textContent = "";
+    return;
+  }
+  const hz = Math.round(20 * Math.pow(1000, (x - b.pL) / b.pw));
   const db = b.maxDb - ((y - b.pT) / b.ph) * (b.maxDb - b.minDb);
-  hoverText.textContent = `${Math.round(20 * Math.pow(1000, (x - b.pL) / b.pw))} Hz · ${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+  hoverText.textContent = `${hz} Hz · ${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
 }
+
 async function applySelected() {
   const name = document.getElementById("profileSel").value;
   if (!name) return alert("Import or paste a preset first.");
-  setStatus("Applying PipeWire filter-chain...");
-  setStatus((await api("/api/apply", { name })).message); await refreshState(name);
+  try {
+    setStatus("Applying PipeWire filter-chain...");
+    const res = await api("/api/apply", { name });
+    await refreshState(name);
+    setStatus(res.message);
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
 async function toggleEQ() {
-  setStatus("Updating PipeWire filter-chain...");
-  setStatus((await api("/api/toggle_eq", { name: document.getElementById("profileSel").value })).message); await refreshState();
+  try {
+    setStatus("Updating PipeWire filter-chain...");
+    const res = await api("/api/toggle_eq", { name: document.getElementById("profileSel").value });
+    await refreshState();
+    setStatus(res.message);
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
 async function saveSettings() {
-  setStatus((await api("/api/settings", { target_node: document.getElementById("sinkSel").value, smart_filter: document.getElementById("smartCb").checked })).message);
+  try {
+    const res = await api("/api/settings", {
+      target_node: document.getElementById("sinkSel").value,
+      smart_filter: document.getElementById("smartCb").checked,
+    });
+    setStatus(res.message);
+    markUnapplied();
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
 async function setPreamp(val) {
   if (!currentProf || isNaN(val)) return;
-  currentProf = await api("/api/profile/preamp", { name: currentProf.name, preamp: val }); renderProfile(currentProf);
+  try {
+    currentProf = await api("/api/profile/preamp", { name: currentProf.name, preamp: val });
+    renderProfile(currentProf);
+    markUnapplied();
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
-const autoPreamp = () => { if (currentProf) setPreamp(currentProf.curve.recommended_preamp); };
+
+function autoPreamp() {
+  if (currentProf) setPreamp(currentProf.curve.recommended_preamp);
+}
+
 async function toggleBand(index, enabled) {
   if (!currentProf) return;
-  currentProf = await api("/api/profile/toggle_band", { name: currentProf.name, index, enabled }); renderProfile(currentProf);
+  try {
+    currentProf = await api("/api/profile/toggle_band", { name: currentProf.name, index, enabled });
+    renderProfile(currentProf);
+    markUnapplied();
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
+async function saveAndApply(name, text) {
+  try {
+    setStatus("Saving & applying...");
+    const res = await api("/api/profile/save", { name, text, apply: true });
+    await refreshState(res.name || name);
+    setStatus(res.message);
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
 async function saveRawAndApply() {
-  let name = document.getElementById("profileSel").value || prompt("Profile name:");
+  const name = document.getElementById("profileSel").value || prompt("Profile name:");
   if (!name || !name.trim()) return;
-  setStatus((await api("/api/profile/save", { name: name.trim(), text: document.getElementById("rawEdit").value, apply: true })).message);
-  await refreshState(name.trim());
+  await saveAndApply(name.trim(), document.getElementById("rawEdit").value);
 }
+
 async function importFileObj(file) {
   if (!file) return;
-  const text = await file.text(), name = prompt("Profile name:", file.name.replace(/\.[^.]+$/, ""));
+  const text = await file.text();
+  const name = prompt("Profile name:", file.name.replace(/\.[^.]+$/, ""));
   if (!name || !name.trim()) return;
-  setStatus((await api("/api/profile/save", { name: name.trim(), text, apply: true })).message); await refreshState(name.trim());
+  await saveAndApply(name.trim(), text);
 }
+
 async function pastePreset() {
   try {
     const text = await navigator.clipboard.readText();
     if (text?.trim()) {
       const name = prompt("Profile name:");
       if (!name || !name.trim()) return;
-      setStatus((await api("/api/profile/save", { name: name.trim(), text, apply: true })).message);
-      await refreshState(name.trim()); return;
+      await saveAndApply(name.trim(), text);
+      return;
     }
   } catch {}
-  document.getElementById("pasteName").value = ""; document.getElementById("pasteBody").value = ""; pasteDlg.showModal();
+  document.getElementById("pasteName").value = "";
+  document.getElementById("pasteBody").value = "";
+  pasteDlg.showModal();
 }
+
 async function submitPasteModal() {
-  const name = document.getElementById("pasteName").value.trim(), text = document.getElementById("pasteBody").value;
+  const name = document.getElementById("pasteName").value.trim();
+  const text = document.getElementById("pasteBody").value;
   if (!name || !text.trim()) return;
   pasteDlg.close();
-  setStatus((await api("/api/profile/save", { name, text, apply: true })).message); await refreshState(name);
+  await saveAndApply(name, text);
 }
+
 async function deleteProfile() {
   const name = document.getElementById("profileSel").value;
   if (!name || !confirm(`Delete '${name}'?`)) return;
-  setStatus((await api("/api/profile/delete", { name })).message); await refreshState();
+  try {
+    const res = await api("/api/profile/delete", { name });
+    await refreshState();
+    setStatus(res.message);
+  } catch (err) {
+    setStatus(err.message);
+  }
 }
+
 async function quitApp() {
   await api("/api/quit", {});
   document.body.innerHTML = '<div style="padding:48px;text-align:center;color:#c2b4aa">pw-eq-gui stopped. You can close this tab.</div>';
 }
-document.addEventListener("dragover", e => { e.preventDefault(); document.body.classList.add("drag"); });
-document.addEventListener("dragleave", () => document.body.classList.remove("drag"));
-document.addEventListener("drop", e => { e.preventDefault(); document.body.classList.remove("drag"); if (e.dataTransfer.files.length) importFileObj(e.dataTransfer.files[0]); });
+
+document.addEventListener("dragover", e => {
+  e.preventDefault();
+  document.body.classList.add("drag");
+});
+document.addEventListener("dragleave", e => {
+  if (!e.relatedTarget) document.body.classList.remove("drag");
+});
+document.addEventListener("drop", e => {
+  e.preventDefault();
+  document.body.classList.remove("drag");
+  if (e.dataTransfer.files.length) importFileObj(e.dataTransfer.files[0]);
+});
+
 refreshState();
 </script>
 </body>
@@ -306,9 +496,27 @@ refreshState();
 def _serialize_profile(prof: core.EQProfile) -> dict:
     freqs, raw_db, total_db = core.compute_response_curve(prof)
     return {
-        "name": prof.name, "preamp": prof.preamp, "raw_text": prof.raw_text, "warnings": prof.warnings,
-        "bands": [{"enabled": b.enabled, "raw_type": b.raw_type, "freq": b.freq, "gain": b.gain, "q": b.q, "has_gain": b.pw_type not in core.NO_GAIN_TYPES} for b in prof.bands],
-        "curve": {"freqs": freqs, "raw_db": raw_db, "total_db": total_db, "recommended_preamp": core.recommended_preamp(prof)},
+        "name": prof.name,
+        "preamp": prof.preamp,
+        "raw_text": prof.raw_text,
+        "warnings": prof.warnings,
+        "bands": [
+            {
+                "enabled": b.enabled,
+                "raw_type": b.raw_type,
+                "freq": b.freq,
+                "gain": b.gain,
+                "q": b.q,
+                "has_gain": b.pw_type not in core.NO_GAIN_TYPES,
+            }
+            for b in prof.bands
+        ],
+        "curve": {
+            "freqs": freqs,
+            "raw_db": raw_db,
+            "total_db": total_db,
+            "recommended_preamp": core.recommended_preamp(prof),
+        },
     }
 
 
@@ -337,72 +545,91 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTML.encode("utf-8"), "text/html; charset=utf-8")
         elif parsed.path == "/api/state":
             sinks, _, _ = core.get_pw_sinks_and_defaults()
+            active_conf = core.ACTIVE_CONF.read_text(encoding="utf-8") if core.ACTIVE_CONF.exists() else ""
             self._send_json({
-                "running": core.is_eq_running(), "state": core.load_state(), "profiles": core.list_profiles(),
+                "running": core.is_eq_running(),
+                "state": core.load_state(),
+                "profiles": core.list_profiles(),
                 "sinks": [s for s in sinks if not core.is_eq_node(s["name"])],
-                "active_conf": core.ACTIVE_CONF.read_text(encoding="utf-8") if core.ACTIVE_CONF.exists() else "",
-                "profiles_dir": str(core.PROFILES_DIR), "service_name": core.SERVICE_NAME,
+                "active_conf": active_conf,
+                "profiles_dir": str(core.PROFILES_DIR),
+                "service_name": core.SERVICE_NAME,
             })
         elif parsed.path == "/api/profile":
             name = urllib.parse.parse_qs(parsed.query).get("name", [""])[0]
-            if not name or name not in core.list_profiles():
-                self._send_json({"error": "Profile not found"}, HTTPStatus.NOT_FOUND)
-            else:
+            try:
                 self._send_json(_serialize_profile(core.load_profile(name)))
+            except (ValueError, FileNotFoundError):
+                self._send_json({"error": "Profile not found"}, HTTPStatus.NOT_FOUND)
         else:
             self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        b = self._read_json()
-        if self.path == "/api/profile/save":
-            name, text = b.get("name", "").strip(), b.get("text", "")
-            if not name:
-                self._send_json({"ok": False, "message": "Missing profile name"})
-                return
-            core.save_profile_text(name, text)
-            ok, msg = core.apply_profile(name) if b.get("apply") else (True, f"Saved '{name}'")
-            self._send_json({"ok": ok, "message": msg})
-        elif self.path == "/api/profile/preamp":
-            prof = core.load_profile(b["name"])
-            prof.preamp = float(b["preamp"])
-            prof.raw_text = core.format_eq_text(prof)
-            core.save_profile_text(prof.name, prof.raw_text)
-            self._send_json(_serialize_profile(prof))
-        elif self.path == "/api/profile/toggle_band":
-            prof = core.load_profile(b["name"])
-            idx = int(b["index"])
-            if 0 <= idx < len(prof.bands):
-                prof.bands[idx].enabled = bool(b["enabled"])
-                prof.raw_text = core.format_eq_text(prof)
-                core.save_profile_text(prof.name, prof.raw_text)
-            self._send_json(_serialize_profile(prof))
-        elif self.path == "/api/profile/delete":
-            name = b.get("name", "")
-            was_active = core.is_eq_running() and core.load_state().get("active_profile") == name
-            core.delete_profile(name)
-            if was_active:
-                core.stop_eq()
-            self._send_json({"ok": True, "message": f"Deleted '{name}'"})
-        elif self.path == "/api/apply":
-            ok, msg = core.apply_profile(b["name"])
-            self._send_json({"ok": ok, "message": msg})
-        elif self.path == "/api/toggle_eq":
-            if core.is_eq_running():
-                ok, msg = core.stop_eq()
+        try:
+            b = self._read_json()
+
+            if self.path == "/api/profile/save":
+                clean = core.save_profile_text(b["name"], b.get("text", ""))
+                if b.get("apply"):
+                    ok, msg = core.apply_profile(clean)
+                else:
+                    ok, msg = True, f"Saved '{clean}'"
+                self._send_json({"ok": ok, "message": msg, "name": clean})
+
+            elif self.path == "/api/profile/preamp":
+                prof = core.load_profile(b["name"])
+                new_text = core.update_preamp_in_text(prof.raw_text, float(b["preamp"]))
+                clean = core.save_profile_text(prof.name, new_text)
+                self._send_json(_serialize_profile(core.load_profile(clean)))
+
+            elif self.path == "/api/profile/toggle_band":
+                prof = core.load_profile(b["name"])
+                new_text = core.toggle_band_in_text(prof.raw_text, int(b["index"]), bool(b["enabled"]))
+                clean = core.save_profile_text(prof.name, new_text)
+                self._send_json(_serialize_profile(core.load_profile(clean)))
+
+            elif self.path == "/api/profile/delete":
+                name = core.sanitize_profile_name(b["name"])
+                was_active = core.is_eq_running() and core.load_state().get("active_profile") == name
+                core.delete_profile(name)
+                if was_active:
+                    core.stop_eq()
+                self._send_json({"ok": True, "message": f"Deleted '{name}'"})
+
+            elif self.path == "/api/apply":
+                ok, msg = core.apply_profile(b["name"])
+                status = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json({"ok": ok, "message": msg}, status)
+
+            elif self.path == "/api/toggle_eq":
+                if core.is_eq_running():
+                    ok, msg = core.stop_eq()
+                else:
+                    name = b.get("name") or core.load_state().get("active_profile", "")
+                    ok, msg = core.apply_profile(name) if name else (False, "No profile selected")
+                status = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json({"ok": ok, "message": msg}, status)
+
+            elif self.path == "/api/settings":
+                state = core.load_state()
+                state["target_node"] = b.get("target_node", "")
+                state["smart_filter"] = bool(b.get("smart_filter", True))
+                core.save_state(state)
+                self._send_json({"ok": True, "message": "Saved output settings (click Apply to reload)"})
+
+            elif self.path == "/api/quit":
+                self._send_json({"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+
             else:
-                name = b.get("name") or core.load_state().get("active_profile", "")
-                ok, msg = core.apply_profile(name) if name else (False, "No profile selected")
-            self._send_json({"ok": ok, "message": msg})
-        elif self.path == "/api/settings":
-            state = core.load_state()
-            state["target_node"], state["smart_filter"] = b.get("target_node", ""), bool(b.get("smart_filter", True))
-            core.save_state(state)
-            self._send_json({"ok": True, "message": "Saved output settings (click Apply to reload)"})
-        elif self.path == "/api/quit":
-            self._send_json({"ok": True})
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
-        else:
-            self.send_error(HTTPStatus.NOT_FOUND)
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+        except FileNotFoundError:
+            self._send_json({"ok": False, "message": "Profile not found."}, HTTPStatus.NOT_FOUND)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            self._send_json({"ok": False, "message": f"Internal error: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 def main() -> int:
@@ -410,12 +637,15 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=0, help="Port to listen on (default: auto)")
     ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
     args = ap.parse_args()
+
     core.ensure_dirs()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url = f"http://127.0.0.1:{server.server_address[1]}"
     print(f"pw-eq-gui running at {url} (Press Ctrl+C to stop)")
+
     if not args.no_browser:
         threading.Timer(0.15, lambda: webbrowser.open(url)).start()
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
